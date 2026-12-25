@@ -148,6 +148,13 @@ static void retro_installProgressFallbacks(void) {
     retro_addFallback(c, @selector(_setProDelayedStartup:), "v@:c", ^(id s, BOOL v){});
 }
 
+// On macOS Golden Gate, -[NSCocoaMenuImpl initWithMenu:] sends -isDirectGestureSpacing to the supermenu's impl.
+// ProKit menus use NSProCarbonMenuImpl, whose AppKit superclass lacks it. The resulting exception aborts loading
+// the source list nib, which later crashes Aperture with a nil childrenKeyPath.
+static void retro_installMenuImplFallbacks(void) {
+    retro_addFallback("NSCarbonMenuImpl", NSSelectorFromString(@"isDirectGestureSpacing"), "c@:", ^BOOL(id s){ return NO; });
+}
+
 static NSColorSpace *retro_remapColorSpace(NSColorSpace *cs) {
     if (cs && cs.colorSpaceModel == NSColorSpaceModelRGB) {
         CGColorSpaceRef cg = cs.CGColorSpace;
@@ -254,11 +261,15 @@ static double retro_segFullWidthAt(id cell, NSInteger seg);
                                    class_getInstanceMethod(class, @selector(patched_updatePaperMenu)));
 
     retro_installProgressFallbacks();
+    retro_installMenuImplFallbacks();
     retro_installSidebarFixes();
 
     retro_swizzle("NSWindow", @"setTitle:", @selector(retro_winSetTitle:));
     if (retro_osAtLeastTahoe()) {
         retro_swizzle("NSProWindowFrame", @"_drawTitleBar:", @selector(retro_proDrawTitleBar:));
+        retro_swizzle("NSThemeFrame", @"_updateTitleTextField", @selector(retro_updateTitleTextField));
+        retro_swizzle("NSThemeFrame", @"_updateTitleProperties:animated:", @selector(retro_updateTitleProperties:animated:));
+        retro_swizzle("NSThemeFrame", @"_updateToolbarTitleVisibility", @selector(retro_updateToolbarTitleVisibility));
     }
 
     if (!retro_osAtLeastSequoia()) return;
@@ -743,10 +754,15 @@ static void retro_forceJustifyGaps(id alv, NSString *ivarName) {
     [self retro_winSetTitle:title];
 }
 
-- (void)retro_proDrawTitleBar:(NSRect)rect {
-    [self retro_proDrawTitleBar:rect];
-    if (![self isKindOfClass:[NSView class]]) return;
-    NSView *frame = (NSView *)self;
+static const void *kRetroProTitleDrawnKey = &kRetroProTitleDrawnKey;
+
+// ProKit draws the window title itself, so AppKit's own title text field would show it a second time.
+static void retro_hideDuplicateTitle(NSView *frame) {
+    if (![frame isKindOfClass:[NSView class]] || !objc_getAssociatedObject(frame, kRetroProTitleDrawnKey)) return;
+    if ([frame respondsToSelector:@selector(_titleTextField)]) {
+        NSView *field = ((id (*)(id, SEL))objc_msgSend)(frame, @selector(_titleTextField));
+        if ([field isKindOfClass:[NSView class]] && !field.isHidden) field.hidden = YES;
+    }
     NSString *title = frame.window.title;
     if (!title.length) return;
     for (NSView *s in frame.subviews) {
@@ -755,6 +771,28 @@ static void retro_forceJustifyGaps(id alv, NSString *ivarName) {
             s.hidden = YES;
         }
     }
+}
+
+- (void)retro_proDrawTitleBar:(NSRect)rect {
+    [self retro_proDrawTitleBar:rect];
+    objc_setAssociatedObject(self, kRetroProTitleDrawnKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    retro_hideDuplicateTitle((NSView *)self);
+}
+
+// AppKit can show the text field again after the title bar was drawn, so hide it after each update as well.
+- (void)retro_updateTitleTextField {
+    [self retro_updateTitleTextField];
+    retro_hideDuplicateTitle((NSView *)self);
+}
+
+- (void)retro_updateTitleProperties:(id)properties animated:(BOOL)animated {
+    [self retro_updateTitleProperties:properties animated:animated];
+    retro_hideDuplicateTitle((NSView *)self);
+}
+
+- (void)retro_updateToolbarTitleVisibility {
+    [self retro_updateToolbarTitleVisibility];
+    retro_hideDuplicateTitle((NSView *)self);
 }
 
 - (id)retro_facetInitWithCoder:(id)coder {
